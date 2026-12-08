@@ -1,0 +1,13 @@
+# polymesher core dependencies
+numpy>=1.24
+scipy>=1.10
+gmsh>=4.11          # STEP/STL reading, CAD feature edges, surface snapping
+tetgen>=0.6         # core tetrahedralisation
+meshio>=5.3         # VTU / mesh IO
+numba>=0.57         # acceleration backend (inside-surface kernel)
+
+# testing
+pytest>=7.0
+
+# optional GPU backend (uncomment the wheel matching your CUDA):
+# cupy-cuda12x
