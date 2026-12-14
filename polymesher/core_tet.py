@@ -120,6 +120,70 @@ def _grid_seeds(cap, bmin, bmax, region, spacing, backend="numpy"):
     return G[dd > 0.6 * spacing]
 
 
+def _graded_seeds(cap, bmin, bmax, region, h_near, h_max, growth, near_dist=0.0,
+                  refine_boxes=None, keep_off=0.6, backend="numpy", max_seeds=20_000_000):
+    """Fluid-side seed points with a graded spacing h(x), from an octree of cells.
+
+        h(x) = min( h_max, h_near + growth * max(d_cap(x) - near_dist, 0),
+                    h_b + growth * d_box(x)  for every refinement box (lo, hi, h_b) )
+
+    d_cap = distance to the nearest cap node, d_box = distance to the box.  The root cells have the edge ~ h_max,
+    a cell is split in 8 until its longest edge is <= h(centre); the centres of the leaves are the seeds.  Cells
+    that are entirely on the solid side of the cap (internal flow: outside) are dropped before they are refined.
+    Seeds closer than keep_off * h to the cap are dropped, as in the uniform seeding.
+    """
+    from scipy.spatial import cKDTree
+    from .accel import inside_surface
+    kd = cKDTree(cap["nodes"])
+    boxes = [(np.asarray(lo, float), np.asarray(hi, float), float(hb)) for lo, hi, hb in (refine_boxes or [])]
+
+    def size(P):
+        d, _ = kd.query(P)
+        h = np.minimum(h_max, h_near + growth * np.maximum(d - near_dist, 0.0))
+        for lo, hi, hb in boxes:
+            db = np.linalg.norm(np.maximum(np.maximum(lo - P, P - hi), 0.0), axis=1)
+            h = np.minimum(h, hb + growth * db)
+        return np.maximum(h, h_near * 0.5 if not boxes else min(h_near, min(b[2] for b in boxes)) * 0.5), d
+
+    ext = bmax - bmin
+    n0 = np.maximum(1, np.ceil(ext / h_max - 1e-9).astype(int))
+    e = ext / n0
+    axes = [bmin[i] + (np.arange(n0[i]) + 0.5) * e[i] for i in range(3)]
+    C = np.array(np.meshgrid(*axes, indexing="ij")).reshape(3, -1).T
+    seeds = []
+    want_inside = (region == "internal")
+    offs = np.array([[i, j, k] for i in (-1, 1) for j in (-1, 1) for k in (-1, 1)], float) * 0.25
+    total = 0
+    while len(C):
+        h, d = size(C)
+        emax = e.max()
+        far = d > 0.9 * emax            # the cell cannot touch the cap
+        drop = np.zeros(len(C), bool)
+        if far.any():
+            ins = inside_surface(np.ascontiguousarray(C[far]), cap["nodes"], cap["tris"], backend=backend)
+            drop[np.flatnonzero(far)[ins != want_inside]] = True
+        leaf = (~drop) & (emax <= h)
+        if leaf.any():
+            seeds.append(np.column_stack([C[leaf], h[leaf]]))
+            total += int(leaf.sum())
+            if total > max_seeds:
+                raise MemoryError(f"graded seeding exceeds {max_seeds} seeds: increase h_max/growth")
+        split = (~drop) & (~leaf)
+        if not split.any():
+            break
+        C = (C[split][:, None, :] + offs[None, :, :] * e[None, None, :]).reshape(-1, 3)
+        e = e / 2.0
+    if not seeds:
+        return np.empty((0, 3))
+    S = np.vstack(seeds)
+    G, hs = S[:, :3], S[:, 3]
+    dd, _ = kd.query(G)
+    G, hs = G[dd > keep_off * hs], hs[dd > keep_off * hs]
+    # cells next to the cap were not classified: do it now
+    ins = inside_surface(np.ascontiguousarray(G), cap["nodes"], cap["tris"], backend=backend)
+    return G[ins == want_inside]
+
+
 def _tet_volumes(V, T):
     a, b, c, d = V[T[:, 0]], V[T[:, 1]], V[T[:, 2]], V[T[:, 3]]
     return np.einsum("ij,ij->i", b - a, np.cross(c - a, d - a)) / 6.0
@@ -152,13 +216,19 @@ def _boundary_faces(V, T):
 
 def build_core_tets(cap, bbox=None, region=None, minratio=1.3,
                     core_size=None, box_size=None, mindihedral=10.0,
-                    backend="auto", verbose=False):
+                    backend="auto", verbose=False,
+                    core_size_near=None, core_growth=None, core_near_dist=0.0, refine_boxes=None):
     """Tetrahedralise the fluid core.
 
     `core_size` (optional): target interior edge length.  Because tetgen's
     volume refinement (-a) would split the cap under -Y, interior resolution is
     instead controlled by seeding fluid-side interior points at ~core_size
     spacing; -Y then preserves the cap exactly (no Steiner points on it).
+
+    Graded core: if `core_growth` is given, the seed spacing is not uniform but h(x) = min(core_size,
+    core_size_near + core_growth * max(d_cap - core_near_dist, 0)), (core_size_near defaults to the mean cap edge
+    length), optionally limited by `refine_boxes = [(lo, hi, h), ...]` (spacing h inside the box, growing with the
+    same rate outside).  `core_size` is then the far-field (largest) spacing.  See `_graded_seeds`.
     """
     region = region or ("external" if cap["grow"] == "outward" else "internal")
     capV = np.asarray(cap["nodes"], dtype=np.float64)
@@ -172,6 +242,8 @@ def build_core_tets(cap, bbox=None, region=None, minratio=1.3,
         if (capV.min(0) < bmin).any() or (capV.max(0) > bmax).any():
             raise ValueError("cap surface is not strictly inside the box")
         bsize = box_size or core_size or 0.25 * (bmax - bmin).max()
+        if core_growth is not None and core_size is None:
+            raise ValueError("graded core needs core_size (the largest, far-field spacing)")
         boxP, boxT = _box_surface(bmin, bmax, bsize)
         P = np.vstack([boxP, capV])
         Tsurf = np.vstack([boxT, capT + len(boxP)])
@@ -179,7 +251,15 @@ def build_core_tets(cap, bbox=None, region=None, minratio=1.3,
         bmin, bmax = capV.min(0), capV.max(0)
         boxP = np.empty((0, 3)); P = capV.copy(); Tsurf = capT.copy()
 
-    if core_size is not None:
+    if core_size is not None and core_growth is not None:
+        if core_size_near is None:
+            ed = np.vstack([capT[:, [0, 1]], capT[:, [1, 2]], capT[:, [2, 0]]])
+            core_size_near = float(np.linalg.norm(capV[ed[:, 0]] - capV[ed[:, 1]], axis=1).mean())
+        seeds = _graded_seeds(cap, bmin, bmax, region, core_size_near, core_size, core_growth,
+                              near_dist=core_near_dist, refine_boxes=refine_boxes, backend=backend)
+        if len(seeds):
+            P = np.vstack([P, seeds])
+    elif core_size is not None:
         seeds = _grid_seeds(cap, bmin, bmax, region, core_size, backend=backend)
         if len(seeds):
             P = np.vstack([P, seeds])

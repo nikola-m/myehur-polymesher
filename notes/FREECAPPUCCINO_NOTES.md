@@ -16,14 +16,13 @@ write_freecappuccino(mesh, "myCase", patch_types={
 ## Format (differences from the OpenFOAM writer)
 - **No `FoamFile` header, no `count( … )` wrapper** — every file is bare records,
   one per line.
-- **1-based indices** everywhere (Fortran): face vertex ids, `owner`,
-  `neighbour`, and the boundary `startFace`.
+- **1-based indices** (Fortran): face vertex ids, `owner`, `neighbour`. The boundary `startFace` is 0-based (see below).
 - `points`    — `x y z`                       (numNodes rows)
 - `faces`     — `nNodes v1 v2 … vN`           (numFaces rows, ids 1-based)
 - `owner`     — one index                     (numFaces rows)
 - `neighbour` — one index                     (numInnerFaces rows)
 - `boundary`  — a `#` comment header line, then one row per patch:
-  `name  type  nFaces  startFace`  (startFace 1-based). The reader
+  `name  type  nFaces  startFace`  (startFace 0-based: `iface = startFace + i`, so numInnerFaces for the first patch). The reader
   (`read_mesh_native`) reads exactly these four tokens — note it *does* expect a
   **type** column (wall/inlet/outlet/symmetry/pressure/…), not just
   name/nFaces/startFace. Default mapping here: `wall→wall`, everything else

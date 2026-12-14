@@ -46,6 +46,10 @@ class Config:
     domain_margin: float = 4.0        # auto box half-size = margin * body half-extent
     core_size: float = None
     box_size: float = None
+    core_size_near: float = None      # graded core: spacing next to the cap (default: mean cap edge)
+    core_growth: float = None         # graded core: spacing growth rate dh/dd (None = uniform core_size)
+    core_near_dist: float = 0.0       # graded core: distance from the cap with constant spacing
+    refine_boxes: list = None         # graded core: [((x0,y0,z0),(x1,y1,z1), h), ...]
     minratio: float = 1.3
     dual_type: str = "median"         # median | circumcenter
     smooth_iters: int = 0             # Laplacian passes on interior dual nodes
@@ -54,6 +58,7 @@ class Config:
     outdir: str = "polymesher_case"
     formats: tuple = ("openfoam",)    # subset of {openfoam, freecappuccino, vtu}
     patch_types: dict = field(default_factory=dict)
+    fc_vtk_templates: bool = False    # freeCappuccino: also write vtk/mesh/*.vtu|vtp templates for its VTK output
     verbose: bool = True
 
 
@@ -113,7 +118,9 @@ def generate(geometry, config=None, **overrides):
     t = time.time()
     core = build_core_tets(cap, bbox=bbox, region=region,
                            minratio=cfg.minratio, core_size=cfg.core_size,
-                           box_size=cfg.box_size, backend=cfg.backend)
+                           box_size=cfg.box_size, backend=cfg.backend,
+                           core_size_near=cfg.core_size_near, core_growth=cfg.core_growth,
+                           core_near_dist=cfg.core_near_dist, refine_boxes=cfg.refine_boxes)
     _log(cfg, f"[3/5] core: {region}, core_size={cfg.core_size} -> "
               f"{len(core['tets'])} tets ({time.time()-t:.1f}s)")
 
@@ -145,7 +152,8 @@ def generate(geometry, config=None, **overrides):
             written["openfoam"] = write_openfoam(mesh, cfg.outdir, cfg.patch_types)
             _log(cfg, f"  wrote OpenFOAM -> {cfg.outdir}/constant/polyMesh")
         elif fmt == "freecappuccino":
-            info = write_freecappuccino(mesh, cfg.outdir, cfg.patch_types)
+            info = write_freecappuccino(mesh, cfg.outdir, cfg.patch_types,
+                                        vtk_templates=cfg.fc_vtk_templates)
             written["freecappuccino"] = info
             note = "" if info["nomax_ok"] else \
                 f"  (raise freeCappuccino nomax to >= {info['max_face_nodes']})"
