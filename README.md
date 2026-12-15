@@ -43,14 +43,34 @@ pip install -r requirements.txt
 tetrahedralises the core; `meshio` writes VTU. No OpenFOAM install is required to
 generate a mesh. The optional GPU backend needs a `cupy` wheel matching your CUDA.
 
+Usage after install:
+```
+pip install -e .
+
+# either command works
+polymesher part.step --n-layers 12 --ratio 1.2 --core-size 0.3 -o run1
+myehur part.stl --grow inward --formats openfoam freecappuccino vtu
+```
+This gives two convenient names (`polymesher` and `myehur`) that both call the same CLI.
+
 ## Tests
 ```
-pytest            # 25 tests, ~16 s, from the repo root
+pytest            # 30 tests, ~16 s, from the repo root
 ```
 See `test/README.md`. The suite covers watertightness and volume-exactness of
 every stage, cap conformity, OpenFOAM/freeCappuccino format conventions,
 multi-body, circumcenter+smoothing, snapping, and accelerator-vs-reference
 agreement.
+
+To troubleshoot you maybe need first to install and check gmsh runtime libraries:
+```
+apt-get install -y libglu1-mesa libgl1 libxrender1 libxcursor1 libxft2 libxinerama1 libfontconfig1 2>&1 | tail -2; cd .../myehur-polymesher && python3 -c "import gmsh; gmsh.initialize(); print('gmsh ok'); gmsh.finalize()" 2>&1 | tail -3
+```
+
+Then run myehur-polymesher tests:
+```
+cd ../myehur-polymesher && (python3 -m pytest -x -q)
+```
 
 ## Pipeline
 ```mermaid
@@ -108,9 +128,7 @@ literally the same polygons and the weld is exact.
   — internal faces first in upper-triangular `owner<neighbour` order, boundary
   grouped by patch.
 - **freeCappuccino**: `outdir/polyMesh/{points,faces,owner,neighbour,boundary,size}`
-  — bare, 1-based, `boundary` rows `name type nFaces startFace`. Note the reader's
-  `nomax=6` face-size cap; polyhedral faces exceed it, so raise `nomax` and
-  recompile (the writer reports the required value). See `FREECAPPUCCINO_NOTES.md`.
+  — bare, 1-based, `boundary` rows `name type nFaces startFace`. See `FREECAPPUCCINO_NOTES.md`.
 - **VTU**: `outdir/hybrid.vtu` (VTK_POLYHEDRON) for ParaView.
 
 ## Quality report

@@ -254,9 +254,7 @@ generate("part.step",
   with internal faces first (upper-triangular, `owner<neighbour`) and boundary
   faces grouped by patch.
 - **`freecappuccino`** → `case/polyMesh/{points,faces,owner,neighbour,boundary,size}`,
-  bare and 1-based. **Caveat**: freeCappuccino's reader caps faces at `nomax=6`
-  nodes; polyhedral faces exceed this, so raise `nomax` in
-  `src/mesh/geometry.f90` and recompile (the writer reports the value needed).
+  bare and 1-based.
 - **`vtu`** → `case/hybrid.vtu` (VTK_POLYHEDRON) for ParaView.
 
 `patch_types` maps patch names to solver BC types (`wall`, `patch`, `inlet`,

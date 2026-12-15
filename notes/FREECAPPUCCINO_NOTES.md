@@ -35,13 +35,11 @@ Face ordering (internal first, upper-triangular `owner<neighbour`, boundary
 grouped by patch) is shared with the OpenFOAM writer via
 `openfoam.order_mesh_faces`, so both exports are consistent.
 
-## Important caveat: `nomax = 6`
-freeCappuccino's reader declares `integer, parameter :: nomax = 6` — a
-compile-time cap of **6 nodes per face**. Polyhedral dual faces routinely exceed
-this (rim polygons around high-valence edges reached **20 nodes** on the sphere
-test). The writer returns `max_face_nodes` and `nomax_ok`, and warns when the cap
-is exceeded. To run such a mesh you must raise `nomax` in `src/mesh/geometry.f90`
-(there are two spots: the native path and the OpenFOAM path
-`read_line_faces_file_polyMesh`) to at least the reported `max_face_nodes`, then
-recompile. This is inherent to using genuinely polyhedral cells; the hex mesher
-from the earlier project stays within 4-node faces and needs no change.
+## Face size (`nomax`) and `mesh_format = 'myehurMesh'`
+Stock freeCappuccino declared `integer, parameter :: nomax = 6` — a compile-time cap of **6 nodes per face**.
+Polyhedral dual faces routinely exceed this (up to **20-24 nodes**). freeCappuccino now finds `nomax` by scanning the
+first integer of every line of `polyMesh/faces`, so no recompilation is needed, and `mesh_format = 'myehurMesh'` in
+`input.nml` selects the face geometry used by myehur (triangles around the vertex-average point of each face) instead of
+the fan from the first node, which gives negative volumes and wrong cell centres for the non-planar faces of thin
+wall-layer cells. The writer still returns `max_face_nodes` / `nomax_ok` and warns when a face has more than 6 nodes
+(relevant for older solvers, which need `nomax` raised in `src/mesh/geometry.f90`).

@@ -21,26 +21,28 @@ The layout is close to OpenFOAM but adapted for the Fortran reader
     `size`      : numNodes / numCells / numInnerFaces / numBoundaryFaces /
                   numFaces  (one integer per line)
 
-Important: freeCappuccino's reader has `integer, parameter :: nomax = 6`, i.e. a
-compile-time cap of 6 nodes per face.  Polyhedral dual faces frequently have more
-than that, so this writer reports the maximum face size and warns when it exceeds
-6 - to load such a mesh you must raise `nomax` in `src/mesh/geometry.f90` (and the
-matching spot in the OpenFOAM reader) and recompile.
+Face size: stock freeCappuccino had a compile-time `nomax = 6` (nodes per face).  Since the commit "Mesh:
+mesh_format='myehurMesh', nomax found from the faces file" the reader finds nomax by scanning the first integer of
+every line of `faces`, so polyhedral faces with up to ~24 nodes need no recompilation.  With an older solver the
+writer warns when a face has more nodes than 6 (raise `nomax` in src/mesh/geometry.f90 and recompile).
 
-Geometry of the solver: freeCappuccino computes the face area vector, centroid, cell volume and centre by fanning
-every face from its FIRST node (src/mesh/geometry.f90, triangle by triangle).  For a planar face the choice of the
-first node does not matter, for the non-planar faces of a polyhedral mesh it does, and for the thin cells of a wall
-layer (thickness much smaller than the sagitta of the wall-surface polygons) an arbitrary choice gives negative cell
-volumes and wrong cell centres (wall distance).  The writer therefore rotates the node list of every face (the winding
-is kept) so that the fan from the first node reproduces the vertex-average triangulation that myehur uses
-(`best_fan_start`): on a 6:1 spheroid mesh with y+ = 1 this took the number of negative-volume cells from 297 to 0
-and the mean first-cell centre distance from 150 um to the designed 15 um.
+Use `mesh_format = 'myehurMesh'` in the solver's input.nml for meshes written here.
 
-nomax: the reader of freeCappuccino has `nomax = 6` (nodes per face, compile time).  Median-dual faces have up to
-about 24 nodes, the wall-layer faces 12, so `nomax` in src/mesh/geometry.f90 must be raised to the maximum face
-size reported by the writer (`max_face_nodes`) and the code recompiled.  (Splitting the big faces into several was
-tried and rejected: sub-faces of a wall face have centroids and normals that do not describe the cell, wall
-distances become wrong by 10-100 first-cell heights.)
+Geometry of the solver: with mesh_format = 'nativeMesh' freeCappuccino computes the face area vector, centroid, cell
+volume and centre by fanning every face from its FIRST node (src/mesh/geometry.f90, triangle by triangle).  For a planar
+face the choice of the first node does not matter, for the non-planar faces of a polyhedral mesh it does, and for the
+thin cells of a wall layer (thickness much smaller than the sagitta of the wall-surface polygons) an arbitrary choice
+gives negative cell volumes and wrong cell centres.  With mesh_format = 'myehurMesh' the solver fans around the
+vertex-average point of the face, exactly the geometry of myehur, and the order of the nodes does not matter.
+
+For 'nativeMesh' (and older solvers) the writer rotates the node list of every face (the winding is kept) so that the
+fan from the first node best reproduces the vertex-average triangulation (`best_fan_start`).  This is a mitigation, not
+a cure: on a 6:1 spheroid with y+ = 1 it took the number of negative-volume cells from 297 to 0 at 55k cells, but
+coarser-level meshes (130k cells) still had one negative cell and first-node-fan volume errors of 1% (median) to 100%
+(worst cell).  Use 'myehurMesh'.
+
+Splitting the big faces into several was tried and rejected: sub-faces of a wall face have centroids and normals that
+do not describe the cell, wall distances become wrong by 10-100 first-cell heights.
 """
 
 from __future__ import annotations
@@ -248,8 +250,7 @@ def write_freecappuccino(mesh, casedir, patch_types=None, vtk_templates=False):
 
     if max_face > 6:
         warnings.warn(
-            f"freeCappuccino nomax=6 but this mesh has faces with up to {max_face} nodes; raise `nomax` in "
-            "src/mesh/geometry.f90 to at least that and recompile, or the reader will overflow.")
+            f"This mesh has faces with up to {max_face} nodes: use a freeCappuccino with mesh_format = 'myehurMesh'.")
 
     return dict(casedir=casedir, n_faces=n_faces, n_internal=n_internal,
                 n_boundary=n_bnd, max_face_nodes=max_face,
