@@ -53,9 +53,14 @@ multi-body, circumcenter+smoothing, snapping, and accelerator-vs-reference
 agreement.
 
 ## Pipeline
-```
-load surface ──▶ boundary-layer prisms ──▶ tetrahedral core ──▶ polyhedral dual
-             ──▶ weld into hybrid PolyMesh ──▶ quality report ──▶ write
+```mermaid
+flowchart LR
+    A["Load Surface"] --> B["Boundary-Layer Prisms"]
+    B --> C["Tetrahedral Core"]
+    C --> D["Polyhedral Dual"]
+    D --> E["Weld into Hybrid PolyMesh"]
+    E --> F["Quality Report"]
+    F --> G["Write"]
 ```
 1. **Geometry** (`geometry.py`): watertight surface, outward-oriented, with
    area-weighted vertex normals, per-vertex median-dual polygons, and feature
