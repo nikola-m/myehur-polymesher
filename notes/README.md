@@ -141,3 +141,4 @@ See `PHASE7_NOTES.md`.
 `geometry.py` · `mesh.py` (PolyMesh container + VTU) · `prisms.py` ·
 `core_tet.py` · `dual.py` · `assemble.py` · `openfoam.py` · `freeCappuccino.py` ·
 `quality.py` · `orchestrator.py`. Per-phase notes: `PHASE1..5_NOTES.md`.
+- `UPGRADE6_NOTES.md` - hollow solids and openings (inlet/outlet without inflation)

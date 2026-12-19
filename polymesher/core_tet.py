@@ -293,6 +293,24 @@ def build_core_tets(cap, bbox=None, region=None, minratio=1.3,
             on = np.all(np.abs(Pb[:, :, axis] - val) < tol, axis=1)
             patch[on] = name
 
+    # internal flow with openings: boundary triangles of the opening regions carry their patch name
+    tri_patch = cap.get("tri_patch")
+    if tri_patch is not None:
+        off = len(boxP)
+        key = {}
+        for t, name in zip(capT, tri_patch):
+            key[tuple(sorted((int(t[0]) + off, int(t[1]) + off, int(t[2]) + off)))] = name
+        missing = 0
+        for i, f in enumerate(bf):
+            nm = key.get(tuple(sorted((int(f[0]), int(f[1]), int(f[2])))))
+            if nm is None:
+                missing += 1
+            else:
+                patch[i] = nm
+        if missing:
+            raise RuntimeError(f"{missing} boundary faces of the tetrahedral core are not faces of the cap "
+                               "(tetgen modified the cap); cannot attach the opening patches")
+
     from collections import Counter
     result = dict(nodes=V, tets=T, tet_volumes=vol,
                   boundary_faces=bf, boundary_patch=patch,

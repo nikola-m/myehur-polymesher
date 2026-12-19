@@ -33,7 +33,7 @@ def _clamp(points, targets, max_disp):
     return points + d * scale[:, None]
 
 
-def snap_cad(points, step_path, max_disp):
+def snap_cad(points, step_path, max_disp, tags=None):
     import gmsh
     gmsh.initialize()
     try:
@@ -42,6 +42,8 @@ def snap_cad(points, step_path, max_disp):
         gmsh.model.occ.importShapes(step_path)
         gmsh.model.occ.synchronize()
         surfs = gmsh.model.getEntities(2)
+        if tags is not None:                       # only the CAD faces that are walls of the fluid domain
+            surfs = [(d, t) for d, t in surfs if int(t) in tags]
         targets = points.copy()
         for i, p in enumerate(points):
             best_d = np.inf; best = None
@@ -115,5 +117,5 @@ def snap_surface(surface, points, max_disp):
     """Dispatch on the surface source (STEP -> CAD, STL -> triangulation)."""
     src = getattr(surface, "source_path", "") or ""
     if src.lower().endswith((".step", ".stp")):
-        return snap_cad(points, src, max_disp)
+        return snap_cad(points, src, max_disp, tags=getattr(surface, "snap_tags", None))
     return snap_stl(points, surface.V, surface.F, max_disp)

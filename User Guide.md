@@ -12,7 +12,7 @@ if you want to understand and tune it, read on.
 3. [Quick start](#3-quick-start)
 4. [Core concepts](#4-core-concepts)
 5. [Input geometry](#5-input-geometry)
-6. [External vs internal flow](#6-external-vs-internal-flow)
+6. [External vs internal flow](#6-external-vs-internal-flow) (6a: [openings / inlet-outlet](#6a-internal-flow-with-open-boundaries-inlet--outlet))
 7. [Boundary layers](#7-boundary-layers)
 8. [The far-field box (external)](#8-the-far-field-box-external)
 9. [Core cell size](#9-core-cell-size)
@@ -121,6 +121,49 @@ The single switch is `grow`:
 ```python
 generate("duct.step", grow="inward", core_size=0.2, ...)     # flow inside a duct
 ```
+
+With a plain closed surface every boundary face is a `wall` and is inflated. For
+ducts and pipes with inlets/outlets use **openings** (next section): opening
+patches are not inflated, only the walls are.
+
+## 6a. Internal flow with open boundaries (inlet / outlet)
+
+Declare which parts of the boundary are *openings*. They become named patches that
+get **no inflation layers**; the prisms line the walls only and the cell faces on
+an opening lie exactly in the opening plane.
+
+```python
+generate("hollow_cylinder.step",
+         hollow=True,                                    # STEP of a hollow solid: mesh the bore
+         openings={"inlet":  {"normal": (0, 0, -1)},      # selector, see below
+                   "outlet": {"normal": (0, 0,  1)}},
+         grow="inward", n_layers=6, first_layer=0.02, ratio=1.2,
+         core_size=0.14, formats=("freecappuccino",), outdir="case")
+```
+
+- **Hollow objects (STEP).** With `hollow=True` the solid's faces are classified by
+  *sky visibility* (rays cast from the face centroids; faces that see the outside
+  are exterior, faces of the bore do not). Only the bore faces are kept as the
+  fluid boundary; the open ends are closed by flat planar caps, one per free
+  boundary loop, which become the openings. Override with `fluid_faces=[CAD tags]`,
+  and tune with `cavity_threshold` (default 0.5).
+- **Closed fluid surfaces.** Without `hollow`, `openings=` selects groups of
+  faces of the closed surface (CAD faces of a STEP, smooth patches of an STL) and
+  names them as openings. STL input needs the closed fluid surface; hollow solids
+  need STEP.
+- **Selectors** (all use the **outward normal of the fluid domain**):
+  `{"plane": (point, normal)}`, `{"normal": (nx, ny, nz)}`,
+  `{"box": (xmin, ymin, zmin, xmax, ymax, zmax)}`, `{"tags": [..]}`,
+  `{"near": (x, y, z)}`, a callable `f(centroid, normal) -> bool`, or a list of
+  selectors (OR). Faces left unclaimed by `openings` and not selected stay walls;
+  free loops of a hollow solid not claimed are named `opening1, opening2, ...`.
+- CLI: `polymesher duct.step --hollow --opening inlet=normal:0,0,-1 --opening outlet=normal:0,0,1 --grow inward`.
+- Patch types for freeCappuccino: `wall`→wall, `inlet*`→inlet, `outlet*`→outlet,
+  anything else→pressure (override with `patch_types`).
+- Openings need `grow="inward"` (set automatically when openings are present).
+  `opening_size` sets the triangle size on the opening faces (default `core_size`).
+- Example: `examples/07_hollow_cylinder/` (meshes a hollow cylinder, runs
+  freeCappuccino and compares with Hagen-Poiseuille).
 
 ## 7. Boundary layers
 
@@ -391,6 +434,11 @@ generate("tube_bundle.stl", grow="outward", core_size=0.4, domain_margin=4.0)
 | `total_thickness` / `first_layer` | auto | BL stack size (give one) |
 | `grow` | `"outward"` | `outward`=external, `inward`=internal |
 | `smooth_passes` | 5 | vertex-normal smoothing passes |
+| `hollow` | `False` | STEP of a hollow solid: mesh the bore, free loops → openings |
+| `openings` | `None` | `{name: selector}`; named opening patches, not inflated (`"auto"` with `hollow`) |
+| `fluid_faces` | auto | explicit CAD face tags of the fluid boundary (hollow) |
+| `cavity_threshold` | 0.5 | sky-visibility threshold for bore detection |
+| `opening_size` | `core_size` | triangle size on opening faces |
 | `snap` | `False` | project wall corners onto the true CAD/STL surface |
 | `bbox` | auto | explicit far-field box (external) |
 | `domain_margin` | 4.0 | auto-box size multiplier |
@@ -408,9 +456,16 @@ generate("tube_bundle.stl", grow="outward", core_size=0.4, domain_margin=4.0)
 
 - One surface per run; bodies must be separate closed shells (no overlapping /
   nested bodies).
-- Boundary layers are applied to the **whole** wall, including internal-flow
-  inlet/outlet caps; suppressing layers per patch is not yet supported (retag the
-  caps afterwards as in the artery example).
+- Openings (inlet/outlet without inflation) are supported for **planar** openings
+  only; two openings must be separated by wall (adjacent differently-named openings
+  and a rim vertex shared by two openings raise `NotImplementedError`). Automatic
+  capping treats each free loop as its own disk, so annular/coaxial hollow caps are
+  not supported. Hollow solids need STEP (STL needs the closed fluid surface).
+- Cells on the rim of an opening (where the prism stack meets the opening plane)
+  have higher skewness than the closed-wall case; use `dual_type="circumcenter"`
+  with `smooth_iters` (the example gets max skewness ~0.44).
+- Without `openings`, boundary layers are applied to the **whole** surface
+  (every boundary face is a wall).
 - Skewness near boundaries/box corners can be moderate; circumcenter+smoothing
   helps interior orthogonality but boundary faces are fixed for conformity.
 - The GPU backend is code-complete but validated only via its CPU fallback here.

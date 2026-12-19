@@ -21,10 +21,8 @@ The layout is close to OpenFOAM but adapted for the Fortran reader
     `size`      : numNodes / numCells / numInnerFaces / numBoundaryFaces /
                   numFaces  (one integer per line)
 
-Face size: stock freeCappuccino had a compile-time `nomax = 6` (nodes per face).  Since the commit "Mesh:
-mesh_format='myehurMesh', nomax found from the faces file" the reader finds nomax by scanning the first integer of
-every line of `faces`, so polyhedral faces with up to ~24 nodes need no recompilation.  With an older solver the
-writer warns when a face has more nodes than 6 (raise `nomax` in src/mesh/geometry.f90 and recompile).
+Face size: old freeCappuccino had a compile-time `nomax = 6` (nodes per face). The new reader now finds nomax by scanning 
+the first integer of every line of `faces`, so polyhedral faces with up to ~24 nodes need no recompilation.
 
 Use `mesh_format = 'myehurMesh'` in the solver's input.nml for meshes written here.
 
@@ -53,7 +51,15 @@ from .openfoam import order_mesh_faces
 
 
 def _patch_type(name):
-    return "wall" if name == "wall" else "pressure"
+    """Default solver boundary type of a patch: wall -> wall, inlet* -> inlet, outlet* -> outlet, else pressure."""
+    low = name.lower()
+    if name == "wall":
+        return "wall"
+    if low.startswith("inlet"):
+        return "inlet"
+    if low.startswith("outlet"):
+        return "outlet"
+    return "pressure"
 
 
 # --------------------------------------------------------------------------- #
@@ -248,11 +254,7 @@ def write_freecappuccino(mesh, casedir, patch_types=None, vtk_templates=False):
         write_vtk_templates(casedir, pts, [faces[fi] for fi in order], [int(owner[fi]) for fi in order],
                             [int(neigh[fi]) for fi in order[:n_internal]], n_internal, patch_ranges, n_cells=n_cells)
 
-    if max_face > 6:
-        warnings.warn(
-            f"This mesh has faces with up to {max_face} nodes: use a freeCappuccino with mesh_format = 'myehurMesh'.")
-
     return dict(casedir=casedir, n_faces=n_faces, n_internal=n_internal,
                 n_boundary=n_bnd, max_face_nodes=max_face,
-                nomax_ok=(max_face <= 6),
+                nomax_ok=(max_face <= 24),
                 patches=[(n, c) for n, c, _ in patch_ranges])

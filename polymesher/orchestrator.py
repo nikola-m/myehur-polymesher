@@ -33,6 +33,12 @@ from .quality import check_mesh, format_report
 class Config:
     # geometry
     stl_size: float = None            # facet size for STEP / weld tol for STL
+    # internal flow: hollow bodies and openings (inlets / outlets get no boundary layers)
+    hollow: bool = False              # STEP is a hollow object (solid with a bore, or open surfaces): mesh its inside
+    openings: object = None           # {name: selector} naming the flat inlet/outlet faces (see openings.make_selector)
+    fluid_faces: object = None        # hollow solids: selector overriding the automatic detection of the wetted faces
+    cavity_threshold: float = 0.5     # hollow solids: a face with sky visibility below this wets the fluid
+    opening_size: float = None        # edge length inside the openings (default core_size, else rim edge length)
     # boundary layers
     n_layers: int = 10
     ratio: float = 1.2
@@ -88,19 +94,31 @@ def generate(geometry, config=None, **overrides):
     if isinstance(geometry, Surface):
         s = geometry
     else:
-        s = load_surface(geometry, size=cfg.stl_size) if cfg.stl_size \
-            else load_surface(geometry)
+        kw = {}
+        if cfg.stl_size:
+            kw["size"] = cfg.stl_size
+        if cfg.hollow or cfg.openings:
+            kw.update(hollow=cfg.hollow, openings=cfg.openings, fluid_faces=cfg.fluid_faces,
+                      cavity_threshold=cfg.cavity_threshold)
+        s = load_surface(geometry, **kw)
     wt = "watertight" if s.is_watertight else "NOT watertight"
     nb = f", {s.n_components} bodies" if s.n_components > 1 else ""
     _log(cfg, f"[1/5] geometry: {len(s.V)} verts, {len(s.F)} tris, {wt}{nb}, "
               f"{len(s.feature_edges)} feature edges")
+    if s.has_openings:
+        if cfg.grow == "outward":
+            cfg.grow = "inward"
+            _log(cfg, "      openings given -> internal flow (grow='inward')")
+        desc = ", ".join(f"{s.regions[i]['name']} (area {s.regions[i]['area']:.4g})" for i in s.open_regions)
+        _log(cfg, f"      openings, no boundary layers there: {desc}")
 
     # 2. boundary layers
     t = time.time()
     block, cap, meta = build_layer_block(
         s, n_layers=cfg.n_layers, ratio=cfg.ratio,
         total_thickness=cfg.total_thickness, first_layer=cfg.first_layer,
-        grow=cfg.grow, smooth_passes=cfg.smooth_passes, snap=cfg.snap)
+        grow=cfg.grow, smooth_passes=cfg.smooth_passes, snap=cfg.snap,
+        opening_size=(cfg.opening_size or cfg.core_size) if s.has_openings else None)
     snapmsg = ""
     if meta.get("snap", {}).get("applied"):
         snapmsg = f", snapped (max {meta['snap']['max_disp']:.3g})"
@@ -109,6 +127,10 @@ def generate(geometry, config=None, **overrides):
               f"(thickness {meta['total_thickness']:.3g}"
               f"{', scaled '+format(meta['thickness_scale'],'.2f') if meta['thickness_scale']<1 else ''}"
               f"{snapmsg}, {time.time()-t:.1f}s)")
+
+    if not meta.get("valid", True):
+        _log(cfg, "  WARNING: no valid boundary-layer block even after backing the thickness off "
+                  f"{8} times - reduce n_layers / total_thickness")
 
     # 3. core tets
     region = "external" if cfg.grow == "outward" else "internal"
@@ -155,9 +177,7 @@ def generate(geometry, config=None, **overrides):
             info = write_freecappuccino(mesh, cfg.outdir, cfg.patch_types,
                                         vtk_templates=cfg.fc_vtk_templates)
             written["freecappuccino"] = info
-            note = "" if info["nomax_ok"] else \
-                f"  (raise freeCappuccino nomax to >= {info['max_face_nodes']})"
-            _log(cfg, f"  wrote freeCappuccino -> {cfg.outdir}/polyMesh{note}")
+            _log(cfg, f"  wrote freeCappuccino -> {cfg.outdir}/polyMesh")
         elif fmt == "vtu":
             path = f"{cfg.outdir}/hybrid.vtu"
             import os
@@ -168,6 +188,8 @@ def generate(geometry, config=None, **overrides):
         else:
             raise ValueError(f"unknown format: {fmt}")
 
+    if s.has_openings:
+        report["openings"] = {s.regions[i]["name"]: float(s.regions[i]["area"]) for i in s.open_regions}
     report["outputs"] = written
     report["runtime_s"] = time.time() - t0
     _log(cfg, f"done in {report['runtime_s']:.1f}s")

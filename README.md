@@ -55,7 +55,7 @@ This gives two convenient names (`polymesher` and `myehur`) that both call the s
 
 ## Tests
 ```
-pytest            # 30 tests, ~16 s, from the repo root
+pytest            # 50 tests, ~30 s, from the repo root
 ```
 See `test/README.md`. The suite covers watertightness and volume-exactness of
 every stage, cap conformity, OpenFOAM/freeCappuccino format conventions,
@@ -159,6 +159,9 @@ See `PHASE7_NOTES.md`.
   non-orthogonality (pair them — see `UPGRADE3_NOTES.md`).
 - **Surface faceting**: `snap=True` projects wall corners onto the true CAD/STL
   surface (`UPGRADE4_NOTES.md`); most effective for STEP with curved faces.
+- **Internal flow with inlets/outlets** (`hollow=True`, `openings=...`): opening
+  patches stay flat and un-inflated, only walls get prisms (`UPGRADE6_NOTES.md`,
+  `examples/07_hollow_cylinder/`).
 - **Multi-body** is supported (one hole marker per connected body); bodies must
   be separate closed shells (not overlapping/nested).
 - Prism, dual, assembly, and quality checks are all vectorised/accelerated.

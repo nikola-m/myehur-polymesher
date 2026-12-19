@@ -63,12 +63,44 @@ def _connected_components(n, edges):
 
 
 class Surface:
-    def __init__(self, V, F, feature_edges=None, source=""):
+    def __init__(self, V, F, feature_edges=None, source="", orient=True,
+                 tri_region=None, regions=None, group=None):
+        """orient=False keeps the winding of F as given (open surfaces, e.g. the wall
+        part of an internal-flow domain, have no meaningful enclosed volume).
+
+        tri_region / regions: per-triangle region id and the region table
+        [{'name': 'wall', 'kind': 'wall'}, {'name': 'inlet', 'kind': 'open', ...}, ...];
+        by default the whole surface is one 'wall' region.  group: per-triangle group id
+        (CAD face tag of a STEP file)."""
         self.V = np.ascontiguousarray(V, dtype=np.float64)
         self.F = np.ascontiguousarray(F, dtype=np.int64)
         self.source = source
         self.source_path = ""
+        self._orient = orient
+        self.nonmanifold_verts = set()
         self._build(feature_edges or set())
+        nF = len(self.F)
+        self.tri_region = (np.zeros(nF, dtype=np.int64) if tri_region is None
+                           else np.ascontiguousarray(tri_region, dtype=np.int64))
+        self.regions = regions if regions is not None else [dict(name="wall", kind="wall")]
+        self.group = (np.zeros(nF, dtype=np.int64) if group is None
+                      else np.ascontiguousarray(group, dtype=np.int64))
+
+    # ---- regions (wall / open) ---------------------------------------------- #
+    @property
+    def open_regions(self):
+        """Indices of the regions of kind 'open' (inlets / outlets)."""
+        return [i for i, r in enumerate(self.regions) if r["kind"] == "open"]
+
+    @property
+    def has_openings(self):
+        return bool(self.open_regions)
+
+    @property
+    def wall_mask(self):
+        """Boolean per triangle: True where the triangle belongs to a wall region."""
+        kinds = np.array([r["kind"] == "wall" for r in self.regions])
+        return kinds[self.tri_region]
 
     # ---- construction ----------------------------------------------------- #
     def _build(self, feature_edges):
@@ -84,7 +116,7 @@ class Surface:
         # enforce globally-outward orientation (assumes watertight solid)
         self.enclosed_volume = float(
             np.einsum("ij,ij->i", tri[:, 0], n).sum() / 6.0)
-        if self.enclosed_volume < 0:
+        if self.enclosed_volume < 0 and self._orient:
             self.F = F = F[:, ::-1].copy()
             self.fnormals = -self.fnormals
             self.enclosed_volume = -self.enclosed_volume
@@ -143,7 +175,13 @@ class Surface:
         return self._eid[(int(a), int(b))]
 
     def _build_rings(self):
-        """Ordered ring [TC(t0), EM(v,s0), TC(t1), EM(v,s1), ...] per vertex."""
+        """Ordered ring per vertex.
+
+        closed fan : [TC(t0), EM(v,s0), TC(t1), EM(v,s1), ...]                (closed=True)
+        open fan   : [EM(v,a), TC(t1), EM(v,b1), ..., TC(tk), EM(v,z)]         (closed=False)
+                     (a boundary vertex of an open surface; its median-dual polygon is
+                     [v] + ring).  A vertex whose triangles form more than one fan
+                     (pinched surface) is recorded in `nonmanifold_verts`."""
         F = self.F
         nV = len(self.V)
         # incident triangles per vertex, with the CCW 'next' vertex around v
@@ -160,7 +198,23 @@ class Surface:
             if not fan:
                 rings.append(None)
                 continue
-            # start anywhere; walk cycle: next-vertex of one = prev-key of next
+            nexts = set(nx for _, nx in fan.values())
+            starts = [p for p in fan if p not in nexts]
+            if starts:                                   # open fan: walk the chain from its start
+                ring = [("E", self.eid(v, starts[0]))]
+                prev = starts[0]
+                n_tri = 0
+                while prev in fan:
+                    t, nxt = fan[prev]
+                    ring.append(("T", t))
+                    ring.append(("E", self.eid(v, nxt)))
+                    prev = nxt
+                    n_tri += 1
+                if len(starts) > 1 or n_tri != len(fan):
+                    self.nonmanifold_verts.add(v)
+                rings.append((ring, False))
+                continue
+            # closed fan: walk the cycle (next-vertex of one = prev-key of the next)
             start_prev = next(iter(fan))
             ring = []
             prev = start_prev
@@ -181,6 +235,8 @@ class Surface:
                 if guard > len(fan) + 2:
                     closed = False
                     break
+            if closed and guard != len(fan):
+                self.nonmanifold_verts.add(v)
             rings.append((ring, closed))
         return rings
 
@@ -190,8 +246,8 @@ class Surface:
         entry = self.rings[v]
         if entry is None:
             return np.zeros((0, 3))
-        ring, _ = entry
-        pts = []
+        ring, closed = entry
+        pts = [] if closed else [self.V[v]]
         for kind, idx in ring:
             pts.append(self.TC[idx] if kind == "T" else self.EM[idx])
         return np.array(pts)
@@ -332,8 +388,13 @@ def load_stl(path, feature_angle=40.0, weld_tol=1e-8):
     return s
 
 
-def load_step(path, size=None, size_min=None, curvature=12):
-    """Read a STEP file and triangulate it with gmsh (OCC kernel)."""
+def _read_step_gmsh(path, size=None, size_min=None, curvature=12):
+    """Read a STEP file with gmsh/OpenCASCADE and triangulate every CAD face.
+
+    Returns dict(coords, tris, cad_tag, feats, kind, has_volume): `cad_tag` is the CAD face tag of
+    every triangle, `kind` maps tag -> gmsh surface type ('Plane', 'Cylinder', ...), `feats` are the
+    exact CAD feature edges (1-D mesh elements of the model curves) as frozenset vertex pairs and
+    `has_volume` tells whether the file contains solids (3-D entities) or only surfaces."""
     import gmsh
     gmsh.initialize()
     try:
@@ -357,8 +418,16 @@ def load_step(path, size=None, size_min=None, curvature=12):
         order = {int(t): i for i, t in enumerate(ntag)}
         remap = np.vectorize(order.get)
 
-        _, _, enodes = gmsh.model.mesh.getElements(2)
-        tris = remap(enodes[0].reshape(-1, 3)).astype(np.int64)
+        tris, cad_tag, kind = [], [], {}
+        for dim, tag in gmsh.model.getEntities(2):
+            _, _, en = gmsh.model.mesh.getElements(2, tag)
+            kind[int(tag)] = gmsh.model.getType(2, tag)
+            if len(en) == 0:
+                continue
+            t = remap(en[0].reshape(-1, 3)).astype(np.int64)
+            tris.append(t); cad_tag.append(np.full(len(t), tag, dtype=np.int64))
+        tris = np.vstack(tris)
+        cad_tag = np.concatenate(cad_tag)
 
         # exact CAD feature edges = 1-D mesh elements on model curves
         feats = set()
@@ -367,23 +436,254 @@ def load_step(path, size=None, size_min=None, curvature=12):
             seg = remap(arr.reshape(-1, 2))
             for a, b in seg:
                 feats.add(frozenset((int(a), int(b))))
+        has_volume = len(gmsh.model.getEntities(3)) > 0
     finally:
         gmsh.finalize()
+    return dict(coords=coords, tris=tris, cad_tag=cad_tag, feats=feats, kind=kind,
+                has_volume=has_volume)
 
-    # weld (curve nodes are shared already, but be safe) and rebuild feature ids
-    V0 = coords
-    s = Surface(V0, tris, feature_edges=feats, source=os.path.basename(path))
+
+def load_step(path, size=None, size_min=None, curvature=12):
+    """Read a STEP file and triangulate it with gmsh (OCC kernel).
+
+    The returned Surface keeps the CAD face tag of every triangle in `surface.group`."""
+    d = _read_step_gmsh(path, size=size, size_min=size_min, curvature=curvature)
+    s = Surface(d["coords"], d["tris"], feature_edges=d["feats"], source=os.path.basename(path),
+                group=d["cad_tag"])
     s.source_path = os.path.abspath(path)
     s.feature_verts = set(int(x) for e in s.feature_edges for x in e)
     return s
 
 
+# --------------------------------------------------------------------------- #
+#  internal flow: hollow bodies and flat openings
+# --------------------------------------------------------------------------- #
+def assign_openings(surface, names, tol_planar=1e-4):
+    """Mark groups of a closed fluid-domain surface as openings (inlet / outlet).
+
+    names: {group id: opening name}.  Adjacent triangles of open groups that carry the SAME
+    name form one region; adjacent triangles with different names are refused (separate the
+    openings by a strip of wall).  Every region must be flat; its plane is stored in the region
+    table (`plane_point`, `plane_normal`, outward normal of the fluid domain).  Sets
+    `surface.tri_region` / `surface.regions` and returns the surface."""
+    from .openings import fit_plane
+    F = surface.F
+    nF = len(F)
+    name_of_tri = np.array([names.get(int(g), "") for g in surface.group], dtype=object)
+    is_open = name_of_tri != ""
+    tri_region = np.zeros(nF, dtype=np.int64)
+    regions = [dict(name="wall", kind="wall")]
+    seen = np.zeros(nF, dtype=bool)
+    for s0 in np.where(is_open)[0]:
+        if seen[s0]:
+            continue
+        nm = name_of_tri[s0]
+        comp = [int(s0)]; seen[s0] = True; stack = [int(s0)]
+        while stack:
+            t = stack.pop()
+            a, b, c = F[t]
+            for u, v in ((a, b), (b, c), (c, a)):
+                for o in surface.edge_faces[surface.eid(u, v)]:
+                    if o == t or not is_open[o]:
+                        continue
+                    if name_of_tri[o] != nm:
+                        raise NotImplementedError(
+                            f"openings '{nm}' and '{name_of_tri[o]}' share an edge: separate them by wall")
+                    if not seen[o]:
+                        seen[o] = True; comp.append(int(o)); stack.append(int(o))
+        comp = np.asarray(comp)
+        vid = np.unique(F[comp])
+        c, n, dev = fit_plane(surface.V[vid])
+        tn = surface.fnormals[comp]
+        mean_n = (tn * surface.face_area[comp, None]).sum(axis=0)
+        mean_n /= np.linalg.norm(mean_n)
+        diam = float(np.linalg.norm(surface.V[vid].max(0) - surface.V[vid].min(0)))
+        if dev > tol_planar * max(diam, 1e-300) or float((tn @ mean_n).min()) < np.cos(np.radians(5.0)):
+            raise ValueError(f"opening '{nm}' is not flat (max distance from its plane {dev:.3g}); "
+                             "only planar inlets / outlets are supported")
+        if float(n @ mean_n) < 0:
+            n = -n
+        tri_region[comp] = len(regions)
+        regions.append(dict(name=str(nm), kind="open", plane_point=c, plane_normal=n,
+                            area=float(surface.face_area[comp].sum()), n_tris=int(len(comp))))
+    surface.tri_region = tri_region
+    surface.regions = regions
+    return surface
+
+
+def _openings_to_names(spec, info, groups_order):
+    """Resolve the `openings` specification to {group id: name}.
+
+    spec: {name: selector, ...} (see openings.make_selector).  Every selector must match at least
+    one group and no group may be matched by two names."""
+    from .openings import make_selector
+    diag = info.get("_diag", 1.0)
+    names = {}
+    for name, sel in spec.items():
+        f = make_selector(sel, diag)
+        hit = [g for g in groups_order if f(info[g])]
+        if not hit:
+            raise ValueError(f"opening '{name}': the selector matches no face "
+                             f"(groups: " + ", ".join(
+                                 f"{g}:{info[g]['kind'] if 'kind' in info[g] else ''}"
+                                 f"@({', '.join(f'{x:.3g}' for x in info[g]['center'])})" for g in groups_order) + ")")
+        for g in hit:
+            if g in names and names[g] != name:
+                raise ValueError(f"face {g} matches both openings '{names[g]}' and '{name}'")
+            names[g] = name
+    return names
+
+
+def load_step_domain(path, size=None, size_min=None, curvature=12, hollow=False, openings=None,
+                     fluid_faces=None, cavity_threshold=0.5, cap_size=None, verbose=False):
+    """Load a STEP file as the boundary of an INTERNAL-flow domain with flat openings.
+
+    hollow=False : the STEP is the closed boundary of the fluid domain (e.g. a solid cylinder that
+                   stands for the fluid in a pipe).  `openings` names the flat CAD faces that are
+                   inlets / outlets.
+    hollow=True  : the STEP is a hollow object: a SOLID with a bore / cavity (a pipe with wall
+                   thickness, a flanged tee, ...) or open SURFACES (a tube without end caps).  The
+                   fluid occupies the inside.  For a solid the faces that wet the fluid are found by
+                   sky visibility (a cavity face sees the sky only through its openings, see
+                   openings.classify_cavity_faces) unless `fluid_faces` selects them; every free
+                   boundary loop of the wetted faces is closed by a flat cap that becomes an opening.
+
+    openings : None | "auto" | {name: selector}   (selectors: openings.make_selector; normals are
+               the outward normals of the fluid domain).  With hollow=True the caps that no selector
+               claims are named opening1, opening2, ...  Without hollow, `openings` is required.
+    fluid_faces : selector (hollow solids) overriding the sky-visibility classification; the group
+               info it sees has the extra key 'sky' and 'normal' pointing out of the SOLID.
+    cap_size : target edge length for the interior of the flat caps (default: mean boundary edge).
+
+    Returns a Surface whose triangles are wound outward from the fluid and that carries the region
+    table (wall / open regions) in `tri_region` / `regions` and the CAD face tag in `group`."""
+    from . import openings as op
+    d = _read_step_gmsh(path, size=size, size_min=size_min, curvature=curvature)
+    V = d["coords"]; F = d["tris"]; G = d["cad_tag"]
+    diag_all = float(np.linalg.norm(V.max(0) - V.min(0)))
+    extra = {t: dict(kind=k) for t, k in d["kind"].items()}
+
+    F, nflip, ok = op.orient_consistently(F)
+    if not ok:
+        raise ValueError("the CAD surface triangulation is not consistently orientable")
+
+    cap_tags = []
+    if hollow:
+        if d["has_volume"]:
+            tri = V[F]
+            vol = float(np.einsum("ij,ij->i", tri[:, 0], np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])).sum() / 6.0)
+            if vol < 0:
+                F = F[:, ::-1].copy()                       # now wound outward from the solid
+            groups = np.unique(G)
+            sky = op.sky_visibility(V, F, G)
+            info = op.group_info(V, F, G, extra={g: dict(kind=extra[g]["kind"], sky=sky[g]) for g in groups})
+            info["_diag"] = diag_all
+            if fluid_faces is not None:
+                sel = op.make_selector(fluid_faces, diag_all)
+                fluid = [int(g) for g in groups if sel(info[int(g)])]
+            else:
+                fluid = [int(g) for g in groups if sky[int(g)] < cavity_threshold]
+            if verbose:
+                for g in groups:
+                    print(f"    face {int(g):3d} {extra[int(g)]['kind']:<10s} sky={sky[int(g)]:.2f} "
+                          f"{'FLUID' if int(g) in fluid else 'solid'}")
+            if not fluid:
+                raise ValueError("hollow=True: no face of the solid was found that bounds a cavity; "
+                                 "select the wetted faces with fluid_faces={'tags': [...]}")
+            if len(fluid) == len(groups):
+                raise ValueError("hollow=True: every face wets the fluid - this is a closed fluid-domain "
+                                 "surface, use hollow=False (and name the openings)")
+            keep = np.isin(G, fluid)
+            F = F[keep][:, ::-1].copy()                      # wound outward from the FLUID now
+            G = G[keep]
+        # (open surfaces: nothing to select; the winding sense is fixed by the closed volume below)
+        used = np.unique(F)
+        remap = -np.ones(len(V), dtype=np.int64); remap[used] = np.arange(len(used))
+        V = V[used]; F = remap[F]
+        feats = set()
+        for e in d["feats"]:
+            a, b = tuple(e)
+            if remap[a] >= 0 and remap[b] >= 0:
+                feats.add(frozenset((int(remap[a]), int(remap[b]))))
+        # close every free boundary loop with a flat cap (exact boundary vertices)
+        loops = op.free_boundary_loops(F)
+        Vs = [V]; Fs = [F]; Gs = [G]
+        nV = len(V)
+        for k, loop in enumerate(loops):
+            P = V[loop]
+            c, n, dev = op.fit_plane(P)
+            ext = float(np.linalg.norm(P.max(0) - P.min(0)))
+            if dev > 1e-4 * ext:
+                raise ValueError(f"free boundary loop {k} is not planar (deviation {dev:.3g}): "
+                                 "only flat inlets / outlets are supported")
+            n_cap = op.newell_normal(P[::-1]); n_cap /= np.linalg.norm(n_cap)
+            el = np.linalg.norm(np.roll(P, -1, 0) - P, axis=1)
+            pts, tr = op.triangulate_planar_region([P], n_cap, size_max=cap_size or float(el.mean()))
+            # new vertices: loop vertices keep their ids, the rest are appended
+            ids = np.concatenate([loop, nV + np.arange(len(pts) - len(loop))])
+            Vs.append(pts[len(loop):]); nV += len(pts) - len(loop)
+            Fs.append(ids[tr])
+            tag = -(k + 1)
+            Gs.append(np.full(len(tr), tag, dtype=np.int64)); cap_tags.append(tag)
+            extra[tag] = dict(kind="Cap")
+        V = np.vstack(Vs); F = np.vstack(Fs); G = np.concatenate(Gs)
+    else:
+        feats = d["feats"]
+        if openings is None or (isinstance(openings, str) and openings == "auto"):
+            raise ValueError("hollow=False needs `openings` ({name: selector}) to say which faces are "
+                             "inlets / outlets; or use hollow=True to cap a hollow body automatically")
+
+    s = Surface(V, F, feature_edges=feats, source=os.path.basename(path), group=G)
+    s.source_path = os.path.abspath(path)
+    s.feature_verts = set(int(x) for e in s.feature_edges for x in e)
+    if not s.is_watertight:
+        raise ValueError("the fluid-domain surface is not watertight after selecting / capping faces")
+    if s.nonmanifold_verts:
+        raise ValueError(f"the fluid-domain surface has {len(s.nonmanifold_verts)} non-manifold vertices")
+
+    info = op.group_info(s.V, s.F, s.group, extra=extra)
+    info["_diag"] = diag_all
+    groups_order = sorted(g for g in info if g != "_diag")
+    spec = openings if isinstance(openings, dict) else {}
+    names = _openings_to_names(spec, info, groups_order)
+    n_auto = 0
+    for t in cap_tags:                                      # unclaimed caps -> opening1, opening2, ...
+        if t not in names:
+            n_auto += 1
+            names[t] = f"opening{n_auto}"
+    if names:
+        assign_openings(s, names)
+    return s
+
+
 def load_surface(path, **kw):
     ext = os.path.splitext(path)[1].lower()
+    hollow = kw.get("hollow", False)
+    openings = kw.get("openings")
+    if isinstance(openings, str) and not hollow:
+        raise ValueError("openings='auto' is only meaningful with hollow=True; otherwise give {name: selector}")
     if ext in (".stl",):
-        return load_stl(path, feature_angle=kw.get("feature_angle", 40.0),
-                        weld_tol=kw.get("weld_tol", 1e-8))
+        if hollow:
+            raise NotImplementedError("hollow=True needs a STEP file (CAD faces); an STL carries no face "
+                                      "information - give the closed fluid-domain surface and `openings`")
+        s = load_stl(path, feature_angle=kw.get("feature_angle", 40.0),
+                     weld_tol=kw.get("weld_tol", 1e-8))
+        if isinstance(openings, dict) and openings:
+            from . import openings as op
+            s.group = op.smooth_patches(s, kw.get("feature_angle", 40.0))
+            diag = float(np.linalg.norm(s.V.max(0) - s.V.min(0)))
+            info = op.group_info(s.V, s.F, s.group)
+            info["_diag"] = diag
+            names = _openings_to_names(openings, info, sorted(g for g in info if g != "_diag"))
+            assign_openings(s, names)
+        return s
     if ext in (".step", ".stp"):
+        if hollow or (isinstance(openings, dict) and openings):
+            return load_step_domain(path, size=kw.get("size"), size_min=kw.get("size_min"),
+                                    curvature=kw.get("curvature", 12), hollow=hollow, openings=openings,
+                                    fluid_faces=kw.get("fluid_faces"),
+                                    cavity_threshold=kw.get("cavity_threshold", 0.5),
+                                    cap_size=kw.get("cap_size"), verbose=kw.get("verbose", False))
         return load_step(path, size=kw.get("size"),
                          size_min=kw.get("size_min"),
                          curvature=kw.get("curvature", 12))

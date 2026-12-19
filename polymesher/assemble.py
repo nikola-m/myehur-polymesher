@@ -28,9 +28,9 @@ from .accel import weld_points
 
 def assemble_hybrid(block, cap, core, dual, verbose=False):
     nP = block.n_cells
-    ncap = len(cap["nodes"])
+    ncap = cap.get("n_wall_verts", len(cap["nodes"]))   # vertices that carry prism stacks
     N = nP // ncap                                   # layers per wall vertex
-    cap2core = cKDTree(core["nodes"]).query(cap["nodes"])[1]   # cap vert -> core cell
+    cap2core = cKDTree(core["nodes"]).query(cap["nodes"][:ncap])[1]   # cap vert -> core cell
 
     Bp = np.asarray(block.points)
     Cp = np.asarray(dual.points)

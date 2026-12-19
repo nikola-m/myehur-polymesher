@@ -57,10 +57,13 @@ def check_mesh(mesh):
     from collections import Counter
     patch_counts = dict(Counter(mesh.patch[fi] for fi in range(len(mesh.faces))
                                 if neigh[fi] < 0))
+    patch_area = {}
+    for fi in np.where(~mi)[0]:
+        patch_area[mesh.patch[fi]] = patch_area.get(mesh.patch[fi], 0.0) + float(np.linalg.norm(areas[fi]))
     n_int = int(mi.sum()); n_bnd = int((~mi).sum())
     return dict(
         n_cells=int(mesh.n_cells), n_faces=len(mesh.faces),
-        n_internal=n_int, n_boundary=n_bnd, patch_counts=patch_counts,
+        n_internal=n_int, n_boundary=n_bnd, patch_counts=patch_counts, patch_area=patch_area,
         vol_min=float(vol.min()), vol_max=float(vol.max()),
         vol_total=float(vol.sum()), n_nonpositive=int((vol <= 0).sum()),
         closure_max=float(openness.max()),
@@ -91,4 +94,6 @@ def format_report(rep):
     L.append(f"    -> {wt}")
     patches = "  ".join(f"{k}({v})" for k, v in sorted(rep['patch_counts'].items()))
     L.append(f"    patches: {patches}")
+    if rep.get("patch_area") and len(rep["patch_area"]) > 1:
+        L.append("    patch areas: " + "  ".join(f"{k} {v:.5g}" for k, v in sorted(rep["patch_area"].items())))
     return "\n".join(L)
